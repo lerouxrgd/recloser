@@ -7,7 +7,7 @@ use crossbeam_epoch as epoch;
 use pin_project::pin_project;
 
 use crate::error::{AnyError, Error, ErrorPredicate};
-use crate::recloser::Recloser;
+use crate::recloser::{Recloser, RecloserState};
 
 /// Provides future aware method on top of a regular [`Recloser`].
 #[derive(Debug, Clone)]
@@ -40,6 +40,11 @@ impl AsyncRecloser {
             predicate,
             checked: false,
         }
+    }
+
+    /// Same as [`Recloser::state`].
+    pub fn state(&self) -> RecloserState {
+        self.inner.state()
     }
 }
 
@@ -156,5 +161,23 @@ mod tests {
         let future = recloser.call(future);
 
         assert!(matches!(task::block_on(future), Err(Error::Rejected)));
+    }
+
+    #[test]
+    fn state_transitions() {
+        let recloser = Recloser::custom().closed_len(1).build();
+        let recloser = AsyncRecloser::from(recloser);
+
+        assert_eq!(recloser.state(), RecloserState::Closed);
+
+        let future = future::ready::<Result<(), ()>>(Err(()));
+        let future = recloser.call(future);
+        assert!(matches!(task::block_on(future), Err(Error::Inner(()))));
+        assert_eq!(recloser.state(), RecloserState::Closed);
+
+        let future = future::ready::<Result<(), ()>>(Err(()));
+        let future = recloser.call(future);
+        assert!(matches!(task::block_on(future), Err(Error::Inner(()))));
+        assert_eq!(recloser.state(), RecloserState::Open);
     }
 }
