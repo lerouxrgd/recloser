@@ -80,6 +80,18 @@ impl Recloser {
         }
     }
 
+    /// Returns the current state of the circuit breaker.
+    pub fn state(&self) -> RecloserState {
+        let guard = &epoch::pin();
+        let shared = self.state.load(Ordering::Acquire, guard);
+        // Safety: safe because `Shared::null()` is never used.
+        match unsafe { shared.deref() } {
+            State::Closed(_) => RecloserState::Closed,
+            State::Open(_, _) => RecloserState::Open,
+            State::HalfOpen(_, _) => RecloserState::HalfOpen,
+        }
+    }
+
     pub(crate) fn call_permitted(&self, guard: &Guard) -> bool {
         let shared = self.state.load(Ordering::Acquire, guard);
         // Safety: safe because `Shared::null()` is never used.
@@ -290,6 +302,18 @@ impl core::fmt::Debug for Recloser {
 
         ds.finish()
     }
+}
+
+/// The publicly observable state of a [`Recloser`], as returned by [`Recloser::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecloserState {
+    /// Allows calls until a failure_rate threshold is reached.
+    Closed,
+    /// Rejects all calls until the open wait duration elapses.
+    Open,
+    /// Allows calls until the underlying ring buffer is full,
+    /// then calculates a failure_rate based on which the next transition will happen.
+    HalfOpen,
 }
 
 /// The states a [`Recloser`] can be in.
@@ -547,12 +571,15 @@ mod tests {
         //   state:  c c o o      h h o o       h h c
         //    flap:  - - 1 1      1 1 2 2       2 2 -
 
+        assert_eq!(recl.state(), RecloserState::Closed);
+
         // Fill the State::Closed ring buffer
         for _ in 0..2 {
             assert!(matches!(
                 recl.call(|| Err::<(), ()>(())),
                 Err(Error::Inner(()))
             ));
+            assert_eq!(recl.state(), RecloserState::Closed);
             assert!(matches!(
                 unsafe { recl.state.load(Relaxed, guard).deref() },
                 State::Closed(_)
@@ -564,6 +591,7 @@ mod tests {
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
+        assert_eq!(recl.state(), RecloserState::Open);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::Open(_, 1)
@@ -576,16 +604,18 @@ mod tests {
         // Transition to State::HalfOpen(1) on first call after 1 sec (open_wait duration)
         sleep(1500);
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert_eq!(recl.state(), RecloserState::HalfOpen);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::HalfOpen(_, 1)
         ));
 
-        // Fill the State::HaflOpen ring buffer
+        // Fill the State::HalfOpen ring buffer
         assert!(matches!(
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
+        assert_eq!(recl.state(), RecloserState::HalfOpen);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::HalfOpen(_, 1)
@@ -596,6 +626,7 @@ mod tests {
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
+        assert_eq!(recl.state(), RecloserState::Open);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::Open(_, 2)
@@ -609,16 +640,18 @@ mod tests {
         // Transition to State::HalfOpen(2) on first call after 1 sec (open_wait duration)
         sleep(1500);
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert_eq!(recl.state(), RecloserState::HalfOpen);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::HalfOpen(_, 2)
         ));
 
-        // Fill the State::HaflOpen ring buffer
+        // Fill the State::HalfOpen ring buffer
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
 
         // Transition to State::Closed when failure rate below threshold
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert_eq!(recl.state(), RecloserState::Closed);
         assert!(matches!(
             unsafe { recl.state.load(Relaxed, guard).deref() },
             State::Closed(_)
