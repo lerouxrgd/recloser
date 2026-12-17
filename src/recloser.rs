@@ -88,23 +88,9 @@ impl Recloser {
             State::HalfOpen(_, _) => true,
             _old_state @ State::Open(until, fc) => {
                 if Instant::now() > *until {
-                    let new_state = State::HalfOpen(RingBuffer::new(self.half_open_len), *fc);
-                    #[cfg(feature = "tracing")]
-                    let new_state_name = new_state.name();
-
-                    let _swapped = self.state.compare_exchange(
-                        shared,
-                        Owned::new(new_state),
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                        guard,
-                    );
-
-                    #[cfg(feature = "tracing")]
-                    if _swapped.is_ok() {
-                        self.emit_transition(_old_state.name(), new_state_name);
-                    }
-
+                    self.transition_state(guard, _old_state, shared, || {
+                        State::HalfOpen(RingBuffer::new(self.half_open_len), *fc)
+                    });
                     true
                 } else {
                     false
@@ -181,7 +167,7 @@ impl Recloser {
         #[cfg(feature = "tracing")]
         let new_state_name = new_state.name();
 
-        let _swapped = self.state.compare_exchange(
+        let swapped = self.state.compare_exchange(
             shared,
             Owned::new(new_state),
             Ordering::Release,
@@ -189,9 +175,14 @@ impl Recloser {
             guard,
         );
 
-        #[cfg(feature = "tracing")]
-        if _swapped.is_ok() {
+        if swapped.is_ok() {
+            #[cfg(feature = "tracing")]
             self.emit_transition(_old_state.name(), new_state_name);
+
+            // Safety: `shared` was just unlinked from `self.state` by our winning CAS;
+            // no future loads can observe it, and any concurrent readers hold a pinned
+            // guard so epoch reclamation waits until they unpin.
+            unsafe { guard.defer_destroy(shared) };
         }
     }
 

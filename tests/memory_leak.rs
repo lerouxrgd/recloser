@@ -1,8 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use recloser::{AsyncRecloser, Recloser};
+use recloser::{AsyncRecloser, Error, Recloser};
 
 struct CountingAllocator;
 
@@ -85,4 +87,85 @@ fn drop_async_recloser_reclaims_state() {
         delta < 64 * 1024,
         "dropping 2,000 AsyncRecloser instances leaked {delta} bytes"
     );
+}
+
+#[test]
+fn state_transitions_reclaim_old_states() {
+    let _guard = TEST_LOCK.lock().unwrap();
+
+    let recloser = Recloser::custom()
+        .closed_len(128)
+        .half_open_len(128)
+        .error_rate(0.5)
+        .open_wait(Duration::ZERO)
+        .build();
+
+    // Warm up epoch collector on this thread.
+    let _ = recloser.call(|| Ok::<(), ()>(()));
+
+    let before = LIVE_BYTES.load(Ordering::SeqCst);
+
+    for _ in 0..1_000 {
+        // Closed -> Open (128 calls fill the ring buffer, 129th trips it).
+        for _ in 0..129 {
+            let _ = recloser.call(|| Err::<(), ()>(()));
+        }
+
+        // Open -> HalfOpen (wait for monotonic clock tick past `until`, if any).
+        loop {
+            match recloser.call(|| Ok::<(), ()>(())) {
+                Ok(()) => break,
+                Err(Error::Rejected) => thread::yield_now(),
+                Err(Error::Inner(())) => unreachable!(),
+            }
+        }
+
+        // HalfOpen -> Closed (1st Ok already recorded above; 128 more complete it).
+        for _ in 0..128 {
+            let _ = recloser.call(|| Ok::<(), ()>(()));
+        }
+    }
+
+    drop(recloser);
+
+    let delta = LIVE_BYTES.load(Ordering::SeqCst) - before;
+    assert!(
+        delta < 64 * 1024,
+        "1,000 Closed->Open->HalfOpen->Closed cycles leaked {delta} bytes"
+    );
+}
+
+#[test]
+fn concurrent_transitions_reclaim_safely() {
+    let _guard = TEST_LOCK.lock().unwrap();
+
+    let recloser = Arc::new(
+        Recloser::custom()
+            .closed_len(8)
+            .half_open_len(8)
+            .error_rate(0.5)
+            .open_wait(Duration::ZERO)
+            .build(),
+    );
+
+    let handles: Vec<_> = (0..4)
+        .map(|tid| {
+            let r = Arc::clone(&recloser);
+            thread::spawn(move || {
+                for i in 0..5_000usize {
+                    if (i + tid) % 2 == 0 {
+                        let _ = r.call(|| Err::<(), ()>(()));
+                    } else {
+                        let _ = r.call(|| Ok::<(), ()>(()));
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    drop(recloser);
 }
