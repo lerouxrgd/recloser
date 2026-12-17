@@ -209,6 +209,22 @@ impl Recloser {
     }
 }
 
+impl Drop for Recloser {
+    fn drop(&mut self) {
+        // Safety: `&mut self` guarantees exclusive access, so no other thread can
+        // load or dereference `self.state`. `self.state` is always initialized with
+        // a non-null `Owned<State>` and never replaced with null until dropped here.
+        unsafe {
+            let shared = self
+                .state
+                .swap(Shared::null(), Ordering::AcqRel, epoch::unprotected());
+            if !shared.is_null() {
+                drop(shared.into_owned());
+            }
+        }
+    }
+}
+
 /// Emit a state-entered tracing event, including `name` only when one is set.
 #[cfg(feature = "tracing")]
 fn emit_state_started(name: Option<&str>, state: &'static str, started_ts: u64) {
