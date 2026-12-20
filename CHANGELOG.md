@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Development dependencies only, the dependencies of the library are unchanged:
+  - Replace `async-std`, which is discontinued, with `smol` in tests.
+  - Remove `doc-comment`, the README doctests already run through `include_str!`.
+  - Remove `num_cpus` in benchmarks, in favor of `std::thread::available_parallelism`.
+- Commit `Cargo.lock`.
+
 ## [1.5.0] - 2026-12-20
 
 ### Added

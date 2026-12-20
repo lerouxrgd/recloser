@@ -16,7 +16,8 @@ const ITER_C: u64 = 10_000;
 const OPEN_WAIT: Duration = Duration::ZERO;
 
 fn concurrent_iters() -> u64 {
-    let cpus = u64::try_from(num_cpus::get()).unwrap_or(1);
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cpus = u64::try_from(cpus).unwrap_or(1);
     ITER_C.saturating_mul(cpus)
 }
 

@@ -25,14 +25,12 @@ pin-project = "1"
 tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
-async-std = "1"
 criterion = "0.8"
-doc-comment = "0.3"
 failsafe = "1"
 mock_instant = "0.6"
-num_cpus = "1"
 rand = "0.10"
 rayon = "1"
+smol = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 

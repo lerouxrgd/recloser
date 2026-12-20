@@ -111,8 +111,23 @@ mod tests {
     use std::future;
     use std::time::Duration;
 
-    use async_std::future::{TimeoutError, timeout};
-    use async_std::task;
+    use smol::Timer;
+
+    /// Returned by [`timeout`] when the future did not complete in time.
+    #[derive(Debug)]
+    struct TimeoutError;
+
+    /// Awaits `future`, or fails with [`TimeoutError`] after `duration`.
+    async fn timeout<T>(
+        duration: Duration,
+        future: impl Future<Output = T>,
+    ) -> Result<T, TimeoutError> {
+        smol::future::or(async { Ok(future.await) }, async {
+            Timer::after(duration).await;
+            Err(TimeoutError)
+        })
+        .await
+    }
 
     use super::*;
 
@@ -124,13 +139,13 @@ mod tests {
         let future = future::ready::<Result<(), ()>>(Err(()));
         let future = recloser.call(future);
 
-        assert!(matches!(task::block_on(future), Err(Error::Inner(()))));
+        assert!(matches!(smol::block_on(future), Err(Error::Inner(()))));
         assert!(recloser.inner.call_permitted());
 
         let future = future::ready::<Result<usize, usize>>(Err(12));
         let future = recloser.call(future);
 
-        assert!(matches!(task::block_on(future), Err(Error::Inner(12))));
+        assert!(matches!(smol::block_on(future), Err(Error::Inner(12))));
         assert!(!recloser.inner.call_permitted());
     }
 
@@ -143,8 +158,8 @@ mod tests {
         let future = recloser.call(future);
 
         assert!(matches!(
-            task::block_on(future),
-            Err(Error::Inner(TimeoutError { .. }))
+            smol::block_on(future),
+            Err(Error::Inner(TimeoutError))
         ));
         assert!(recloser.inner.call_permitted());
 
@@ -152,14 +167,14 @@ mod tests {
         let future = recloser.call(future);
 
         assert!(matches!(
-            task::block_on(future),
-            Err(Error::Inner(TimeoutError { .. }))
+            smol::block_on(future),
+            Err(Error::Inner(TimeoutError))
         ));
         assert!(!recloser.inner.call_permitted());
 
         let future = timeout(Duration::from_millis(5), future::pending::<usize>());
         let future = recloser.call(future);
 
-        assert!(matches!(task::block_on(future), Err(Error::Rejected)));
+        assert!(matches!(smol::block_on(future), Err(Error::Rejected)));
     }
 }
