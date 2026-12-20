@@ -15,6 +15,10 @@ all-features = true
 default = []
 tracing = ["dep:tracing"]
 
+[[example]]
+name = "observability"
+required-features = ["tracing"]
+
 [[bench]]
 harness = false
 name = "recloser"

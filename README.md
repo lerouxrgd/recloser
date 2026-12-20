@@ -7,136 +7,119 @@
 
 A concurrent [circuit breaker][cb] implemented with ring buffers.
 
-The `Recloser` struct provides a `call(...)` method to wrap function calls that may
-fail, it will eagerly reject them when some `failure_rate` is reached, and it will allow
-them again after some time.  A future aware version of `call(...)` is also available
-through an `AsyncRecloser` wrapper.
+`Recloser::call` wraps a call that may fail. When the failure rate gets too high, calls
+are rejected without being performed, then allowed again after some time.
+`AsyncRecloser` does the same for futures.
 
-The API is largely based on [failsafe][] and the ring buffer implementation on
-[resilient4j][].
+The API is largely based on [failsafe][] and the ring buffer approach on
+[resilience4j][].
 
 [cb]: https://martinfowler.com/bliki/CircuitBreaker.html
 [failsafe]: https://github.com/dmexe/failsafe-rs
-[resilient4j]: https://resilience4j.readme.io/docs/circuitbreaker
+[resilience4j]: https://resilience4j.readme.io/docs/circuitbreaker
 
 ## Usage
 
-The `Recloser` can be in three states:
- - `State::Closed(RingBuffer(len))`: The initial `Recloser`'s state. At least `len`
-   calls will be performed before calculating a `failure_rate` based on which
-   transitions to `State::Open(_)` state may happen.
- - `State::Open(duration)`: All calls will return `Err(Error::Rejected)` until
-   `duration` has elapsed, then transition to `State::HalfOpen(_)` state will happen.
- - `State::HalfOpen(RingBuffer(len))`: At least `len` calls will be performed before
-   calculating a `failure_rate` based on which transitions to either `State::Closed(_)`
-   or `State::Open(_)` states will happen.
-
-The state transition settings can be customized as follows:
-
- ```rust
-use std::time::Duration;
-use recloser::Recloser;
-
-// Equivalent to Recloser::default()
-let recloser = Recloser::custom()
-    .error_rate(0.5)
-    .closed_len(100)
-    .half_open_len(10)
-    .open_wait(Duration::from_secs(30))
-    .build();
-```
-
-Wrapping dangerous function calls in order to control failure propagation:
-
 ```rust
-use recloser::{Recloser, Error};
+use recloser::{Error, Recloser};
 
-// Performs 1 call before calculating failure_rate
+// Computes the failure rate over the last call
 let recloser = Recloser::custom().closed_len(1).build();
-
-let f1 = || Err::<(), usize>(1);
-
-// First call, just recorded as an error
-let res = recloser.call(f1);
-assert!(matches!(res, Err(Error::Inner(1))));
-
-// Now also computes failure_rate, that is 100% here
-// Will transition to State::Open afterward
-let res = recloser.call(f1);
-assert!(matches!(res, Err(Error::Inner(1))));
-
-let f2 = || Err::<(), i64>(-1);
-
-// All calls are rejected (while in State::Open)
-let res = recloser.call(f2);
-assert!(matches!(res, Err(Error::Rejected)));
-```
-
-It is also possible to discard some errors on a per call basis.
-This behavior is controlled by the `ErrorPredicate<E>`trait, which is already
-implemented for all `Fn(&E) -> bool`.
-
-```rust
-use recloser::{Recloser, Error};
-
-let recloser = Recloser::default();
 
 let f = || Err::<(), usize>(1);
 
-// Custom predicate that doesn't consider usize values as errors
-let p = |_: &usize| false;
+// The first call fills the ring buffer, the second one opens the circuit
+assert!(matches!(recloser.call(f), Err(Error::Inner(1))));
+assert!(matches!(recloser.call(f), Err(Error::Inner(1))));
 
-// Will not record resulting Err(1) as an error
-let res = recloser.call_with(p, f);
+// Calls are now rejected without being performed
+assert!(matches!(recloser.call(f), Err(Error::Rejected)));
+```
+
+A `Recloser` is in one of three states:
+- **Closed**: calls are performed and their results recorded in a ring buffer of
+  `closed_len` calls. Once it is full, the circuit opens if the failure rate reaches
+  `error_rate_closed`.
+- **Open**: calls are rejected with `Error::Rejected`. After `open_wait`, the next call
+  goes half-open.
+- **Half-open**: calls are recorded in a ring buffer of `half_open_len` calls. Once it is
+  full, a success closes the circuit if the failure rate is at most
+  `error_rate_half_open`, and a failure opens it again if the rate reaches it.
+
+## Configuration
+
+```rust
+use std::time::Duration;
+use recloser::Recloser;
+
+let recloser = Recloser::custom()
+    .error_rate(0.5) // Sets both error_rate_closed and error_rate_half_open
+    .closed_len(100)
+    .half_open_len(10)
+    .open_wait(Duration::from_secs(30))
+    // Optional: wait longer each time the circuit opens again, capped at 5 minutes
+    .open_wait_strategy(|fail_count: u32, open_wait: Duration| {
+        open_wait
+            .saturating_mul(2u32.saturating_pow(fail_count))
+            .min(Duration::from_secs(300))
+    })
+    .build();
+```
+
+`Recloser::default()` uses the same settings, without wait strategy.
+
+By default any `Err` is recorded as a failure. `call_with` takes an `ErrorPredicate`,
+implemented for any `Fn(&E) -> bool`, to decide which errors count:
+
+```rust
+use recloser::{Error, Recloser};
+
+let recloser = Recloser::default();
+
+// Not recorded as a failure
+let res = recloser.call_with(|_: &usize| false, || Err::<(), usize>(1));
 assert!(matches!(res, Err(Error::Inner(1))));
 ```
 
-Wrapping functions that return `Future`s requires to use an `AsyncRecloser` that just
-wraps a regular `Recloser`.
+## Async
 
 ```rust
-use std::future;
-use recloser::{Recloser, Error, AsyncRecloser};
+use recloser::{AsyncRecloser, Error, Recloser};
+
+async fn fetch() -> Result<String, std::io::Error> {
+    Ok("data".to_owned())
+}
+
+async fn guarded_fetch(recloser: &AsyncRecloser) -> Result<String, Error<std::io::Error>> {
+    recloser.call(fetch()).await
+}
 
 let recloser = AsyncRecloser::from(Recloser::default());
-
-let future = future::ready::<Result<(), usize>>(Err(1));
-let future = recloser.call(future);
 ```
+
+`AsyncRecloser` is cheap to clone and shares the state of the wrapped `Recloser`.
 
 ## Observability
 
-With the optional **tracing** Cargo feature activated, `Recloser` instances will emit
-events when transitioning states.
+With the `tracing` feature, a `Recloser` emits an event each time it enters or leaves a
+state, with target `recloser::RECLOSER_EVENT`. An optional name identifies the circuit
+breaker:
 
-This is demonstrated in the [observability.rs](./examples/observability.rs) example:
-
-```sh
-cargo run --features tracing --example observability
+```rust,ignore
+let recloser = Recloser::custom().name("payments").build();
 ```
 
-Emitted tracing events:
+Output of the [observability](./examples/observability.rs) example
+(`cargo run --features tracing --example observability`):
 
-```rust
-// Recloser transitioned into `State::Closed(__)`
-tracing::event!(
-    target: recloser::RECLOSER_EVENT,
-    tracing::Level::INFO,
-    state = "Closed",
-    started_ts = 1755616511
-);
-
-// Recloser transitioned out of `State::Closed(__)`
-tracing::event!(
-    target: recloser::RECLOSER_EVENT,
-    tracing::Level::INFO,
-    state = "Closed",
-    ended_ts = 1755616514,
-    duration_sec = 3
-);
+```text
+INFO recloser_event: name="payments" state="Closed" started_ts=1797782635
+INFO recloser_event: name="payments" state="Closed" ended_ts=1797782638 duration_sec=3
+INFO recloser_event: name="payments" state="Open" started_ts=1797782638
+INFO recloser_event: name="payments" state="Open" ended_ts=1797782639 duration_sec=1
 ```
 
-## Performances
+## Performance
 
 Benchmarks for `Recloser` and `failsafe::CircuitBreaker`, with a workload where every call
 is performed and recorded: 1 call in 5 fails, and an open circuit goes half-open on the
@@ -151,4 +134,4 @@ recloser_concurrent     time:   [5.5421 ms 5.6118 ms 5.6918 ms]
 failsafe_concurrent     time:   [12.948 ms 13.023 ms 13.089 ms]
 ```
 
-These benchmarks were run on a `Intel Core i5-8365U @ 8x 1.6GHz` CPU.
+These benchmarks were run on an `Intel Core i5-8365U @ 8x 1.6GHz` CPU.

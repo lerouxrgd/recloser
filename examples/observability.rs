@@ -28,6 +28,7 @@ fn main() {
 
     let recl = Arc::new(
         Recloser::custom()
+            .name("payments")
             .error_rate(0.3)
             .closed_len(20)
             .half_open_len(10)
