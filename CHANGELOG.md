@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Recording a call result is lock-free instead of taking a spinlock: much faster with
+  concurrent calls, slightly slower single-threaded.
+
 ## [1.5.1] - 2026-12-20
 
 ### Changed
