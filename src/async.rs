@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crossbeam_epoch as epoch;
 use pin_project::pin_project;
 
 use crate::error::{AnyError, Error, ErrorPredicate};
@@ -69,27 +68,26 @@ where
     type Output = Result<T, Error<E>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let guard = &epoch::pin();
         let this = self.project();
 
         if !&*this.checked {
             *this.checked = true;
-            if !this.recloser.inner.call_permitted(guard) {
+            if !this.recloser.inner.call_permitted() {
                 return Poll::Ready(Err(Error::Rejected));
             }
         }
 
         match this.future.poll(cx) {
             Poll::Ready(Ok(ok)) => {
-                this.recloser.inner.on_success(guard);
+                this.recloser.inner.on_success();
                 Poll::Ready(Ok(ok))
             }
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => {
                 if this.predicate.is_err(&err) {
-                    this.recloser.inner.on_error(guard);
+                    this.recloser.inner.on_error();
                 } else {
-                    this.recloser.inner.on_success(guard);
+                    this.recloser.inner.on_success();
                 }
                 Poll::Ready(Err(Error::Inner(err)))
             }
@@ -109,8 +107,6 @@ mod tests {
 
     #[test]
     fn multi_futures() {
-        let guard = &epoch::pin();
-
         let recloser = Recloser::custom().closed_len(1).build();
         let recloser = AsyncRecloser::from(recloser);
 
@@ -118,19 +114,17 @@ mod tests {
         let future = recloser.call(future);
 
         assert!(matches!(task::block_on(future), Err(Error::Inner(()))));
-        assert!(recloser.inner.call_permitted(guard));
+        assert!(recloser.inner.call_permitted());
 
         let future = future::ready::<Result<usize, usize>>(Err(12));
         let future = recloser.call(future);
 
         assert!(matches!(task::block_on(future), Err(Error::Inner(12))));
-        assert!(!recloser.inner.call_permitted(guard));
+        assert!(!recloser.inner.call_permitted());
     }
 
     #[test]
     fn custom_timeout() {
-        let guard = &epoch::pin();
-
         let recloser = Recloser::custom().closed_len(1).build();
         let recloser = AsyncRecloser::from(recloser);
 
@@ -141,7 +135,7 @@ mod tests {
             task::block_on(future),
             Err(Error::Inner(TimeoutError { .. }))
         ));
-        assert!(recloser.inner.call_permitted(guard));
+        assert!(recloser.inner.call_permitted());
 
         let future = timeout(Duration::from_millis(5), future::pending::<usize>());
         let future = recloser.call(future);
@@ -150,7 +144,7 @@ mod tests {
             task::block_on(future),
             Err(Error::Inner(TimeoutError { .. }))
         ));
-        assert!(!recloser.inner.call_permitted(guard));
+        assert!(!recloser.inner.call_permitted());
 
         let future = timeout(Duration::from_millis(5), future::pending::<usize>());
         let future = recloser.call(future);
