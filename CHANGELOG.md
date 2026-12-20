@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-20
+
 ### Changed
 
 - Recording a call result is lock-free instead of taking a spinlock: much faster with
@@ -133,7 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial release: `Recloser` circuit breaker with ring buffers for the closed and half-open
   states, configurable with `RecloserBuilder`, and an `AsyncRecloser` wrapper for futures.
 
-[Unreleased]: https://github.com/lerouxrgd/recloser/compare/1.5.1...HEAD
+[Unreleased]: https://github.com/lerouxrgd/recloser/compare/1.6.0...HEAD
+[1.6.0]: https://github.com/lerouxrgd/recloser/compare/1.5.1...1.6.0
 [1.5.1]: https://github.com/lerouxrgd/recloser/compare/1.5.0...1.5.1
 [1.5.0]: https://github.com/lerouxrgd/recloser/compare/1.4.0...1.5.0
 [1.4.0]: https://github.com/lerouxrgd/recloser/compare/1.3.1...1.4.0
