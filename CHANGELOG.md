@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-20
+
 ### Added
 
 - `RecloserFuture` implements `Debug`.
@@ -116,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial release: `Recloser` circuit breaker with ring buffers for the closed and half-open
   states, configurable with `RecloserBuilder`, and an `AsyncRecloser` wrapper for futures.
 
-[Unreleased]: https://github.com/lerouxrgd/recloser/compare/1.4.0...HEAD
+[Unreleased]: https://github.com/lerouxrgd/recloser/compare/1.5.0...HEAD
+[1.5.0]: https://github.com/lerouxrgd/recloser/compare/1.4.0...1.5.0
 [1.4.0]: https://github.com/lerouxrgd/recloser/compare/1.3.1...1.4.0
 [1.3.1]: https://github.com/lerouxrgd/recloser/compare/1.3.0...1.3.1
 [1.3.0]: https://github.com/lerouxrgd/recloser/compare/1.2.0...1.3.0
