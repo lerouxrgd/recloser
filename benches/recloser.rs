@@ -1,9 +1,10 @@
+//! Compares recloser with failsafe, single-threaded and across all CPUs.
+
 use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use fake_clock::FakeClock;
-use num_cpus;
 use rayon::prelude::*;
 
 use failsafe::{CircuitBreaker, Config, backoff, failure_policy};
@@ -11,12 +12,17 @@ use recloser::Recloser;
 
 const ITER_C: u64 = 10_000;
 
+fn concurrent_iters() -> u64 {
+    let cpus = u64::try_from(num_cpus::get()).unwrap_or(1);
+    ITER_C.saturating_mul(cpus)
+}
+
 fn sleep(time: u64) {
     FakeClock::advance_time(time);
 }
 
 fn dangerous_call(n: u64) -> Result<u64, u64> {
-    if n % 5 == 0 {
+    if n.is_multiple_of(5) {
         black_box(Err(n))
     } else {
         black_box(Ok(n))
@@ -90,58 +96,52 @@ fn failsafe_simple() {
 fn recloser_concurrent() {
     let recloser = make_recloser();
 
-    (0..ITER_C * num_cpus::get() as u64)
-        .into_par_iter()
-        .for_each(|i| {
-            match recloser.call(|| dangerous_call(i)) {
-                Ok(_) => {}
-                Err(recloser::Error::Inner(_)) => {}
-                Err(_) => {}
-            };
-            sleep(1500);
-        });
+    (0..concurrent_iters()).into_par_iter().for_each(|i| {
+        match recloser.call(|| dangerous_call(i)) {
+            Ok(_) => {}
+            Err(recloser::Error::Inner(_)) => {}
+            Err(_) => {}
+        };
+        sleep(1500);
+    });
 }
 
 fn recloser_concurrent_with_strategy() {
     let recloser = make_recloser_with_strategy();
 
-    (0..ITER_C * num_cpus::get() as u64)
-        .into_par_iter()
-        .for_each(|i| {
-            match recloser.call(|| dangerous_call(i)) {
-                Ok(_) => {}
-                Err(recloser::Error::Inner(_)) => {}
-                Err(_) => {}
-            };
-            sleep(1500);
-        });
+    (0..concurrent_iters()).into_par_iter().for_each(|i| {
+        match recloser.call(|| dangerous_call(i)) {
+            Ok(_) => {}
+            Err(recloser::Error::Inner(_)) => {}
+            Err(_) => {}
+        };
+        sleep(1500);
+    });
 }
 
 fn failsafe_concurrent() {
     let circuit_breaker = make_failsafe();
 
-    (0..ITER_C * num_cpus::get() as u64)
-        .into_par_iter()
-        .for_each(|i| {
-            match circuit_breaker.call(|| dangerous_call(i)) {
-                Ok(_) => {}
-                Err(failsafe::Error::Inner(_)) => {}
-                Err(_) => {}
-            };
-            sleep(1500);
-        });
+    (0..concurrent_iters()).into_par_iter().for_each(|i| {
+        match circuit_breaker.call(|| dangerous_call(i)) {
+            Ok(_) => {}
+            Err(failsafe::Error::Inner(_)) => {}
+            Err(_) => {}
+        };
+        sleep(1500);
+    });
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
-    c.bench_function("recloser_simple", |b| b.iter(|| recloser_simple()));
-    c.bench_function("failsafe_simple", |b| b.iter(|| failsafe_simple()));
-    c.bench_function("recloser_concurrent", |b| b.iter(|| recloser_concurrent()));
-    c.bench_function("failsafe_concurrent", |b| b.iter(|| failsafe_concurrent()));
+    c.bench_function("recloser_simple", |b| b.iter(recloser_simple));
+    c.bench_function("failsafe_simple", |b| b.iter(failsafe_simple));
+    c.bench_function("recloser_concurrent", |b| b.iter(recloser_concurrent));
+    c.bench_function("failsafe_concurrent", |b| b.iter(failsafe_concurrent));
     c.bench_function("recloser_simple_with_strategy", |b| {
-        b.iter(|| recloser_simple_with_strategy())
+        b.iter(recloser_simple_with_strategy)
     });
     c.bench_function("recloser_concurrent_with_strategy", |b| {
-        b.iter(|| recloser_concurrent_with_strategy())
+        b.iter(recloser_concurrent_with_strategy)
     });
 }
 

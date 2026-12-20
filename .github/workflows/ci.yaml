@@ -6,10 +6,31 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same branch or PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  fmt:
+    name: Check formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup update stable
+          rustup default stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,tombi
+      - run: just fmt
+
   build-and-test:
     name: Build and test
     runs-on: ${{ matrix.os }}
@@ -19,11 +40,22 @@ jobs:
         toolchain: [stable]
         feature: [default, tracing]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - run: |
           rustup update ${{ matrix.toolchain }}
           rustup default ${{ matrix.toolchain }}
-      - run: cargo fmt --check --all
-      - run: cargo clippy --features ${{ matrix.feature }} --tests -- -D warnings
-      - run: cargo build --features ${{ matrix.feature }}
-      - run: cargo test --features ${{ matrix.feature }} --verbose
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just lint --features ${{ matrix.feature }}
+      - run: just test --features ${{ matrix.feature }} --verbose
+
+  msrv:
+    name: Check MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just msrv

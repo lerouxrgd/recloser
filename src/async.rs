@@ -60,6 +60,17 @@ pub struct RecloserFuture<F, P> {
     checked: bool,
 }
 
+/// Shows the recloser and whether the call was permitted yet, not the wrapped
+/// future and predicate, which are often not `Debug` (e.g. async blocks, closures).
+impl<F, P> core::fmt::Debug for RecloserFuture<F, P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecloserFuture")
+            .field("recloser", &self.recloser)
+            .field("checked", &self.checked)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<F, T, E, P> Future for RecloserFuture<F, P>
 where
     F: Future<Output = Result<T, E>>,

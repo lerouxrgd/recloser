@@ -1,3 +1,13 @@
+//! Runs concurrent calls through a named recloser and logs its state transitions
+//! with `tracing` (run with `--features tracing`).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "example code"
+)]
+
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;

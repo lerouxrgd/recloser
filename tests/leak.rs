@@ -13,16 +13,25 @@ struct CountingAlloc;
 
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 
+#[expect(unsafe_code, reason = "a global allocator requires unsafe")]
+// SAFETY: delegates to `System`, only counting the requested sizes.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE_BYTES.fetch_add(layout.size() as isize, Relaxed);
+        LIVE_BYTES.fetch_add(size(layout), Relaxed);
+        // SAFETY: same contract as `GlobalAlloc::alloc`, upheld by the caller.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE_BYTES.fetch_sub(layout.size() as isize, Relaxed);
+        LIVE_BYTES.fetch_sub(size(layout), Relaxed);
+        // SAFETY: same contract as `GlobalAlloc::dealloc`, upheld by the caller.
         unsafe { System.dealloc(ptr, layout) }
     }
+}
+
+/// `Layout` guarantees `size <= isize::MAX`, so this never saturates.
+fn size(layout: Layout) -> isize {
+    isize::try_from(layout.size()).unwrap_or(isize::MAX)
 }
 
 #[global_allocator]
@@ -60,11 +69,11 @@ fn no_leak_on_transitions_and_drop() {
     }
 
     collect_garbage();
-    let after_cycles = LIVE_BYTES.load(Relaxed) - baseline;
+    let after_cycles = LIVE_BYTES.load(Relaxed).saturating_sub(baseline);
 
     drop(recl);
     collect_garbage();
-    let after_drop = LIVE_BYTES.load(Relaxed) - baseline;
+    let after_drop = LIVE_BYTES.load(Relaxed).saturating_sub(baseline);
 
     // A leak would retain at least ~100 bytes per cycle (> 1 MB in total).
     assert!(

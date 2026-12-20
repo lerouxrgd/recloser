@@ -16,6 +16,8 @@ use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned, Shared};
 use crate::error::{AnyError, Error, ErrorPredicate};
 use crate::ring_buffer::RingBuffer;
 
+/// Target of the [`tracing`](https://docs.rs/tracing) events emitted on state transitions
+/// (requires the `tracing` feature).
 pub const RECLOSER_EVENT: &str = "recloser_event";
 
 /// A concurrent cirbuit breaker based on `RingBuffer`s that allows or rejects
@@ -43,6 +45,11 @@ impl Recloser {
     /// Wraps a function that may fail, records the result as success or failure. Uses
     /// default [`AnyError`] predicate that considers any [`Err(_)`](Result::Err) as a
     /// failure. Based on the result, state transition may happen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rejected`] without calling `f` when the circuit is open, or
+    /// [`Error::Inner`] when `f` returns an error.
     pub fn call<F, T, E>(&self, f: F) -> Result<T, Error<E>>
     where
         F: FnOnce() -> Result<T, E>,
@@ -53,6 +60,12 @@ impl Recloser {
     /// Wraps a function that may fail, the custom `predicate` will be used to
     /// determine whether the result was a success or failure.
     /// Based on the result, state transition may happen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rejected`] without calling `f` when the circuit is open, or
+    /// [`Error::Inner`] when `f` returns an error (whether or not `predicate` counts it
+    /// as a failure).
     pub fn call_with<P, F, T, E>(&self, predicate: P, f: F) -> Result<T, Error<E>>
     where
         P: ErrorPredicate<E>,
@@ -83,14 +96,18 @@ impl Recloser {
         // so that the global epoch can keep advancing and garbage can be reclaimed.
         let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to deref a `Shared`"
+        )]
+        // SAFETY: `state` is never null (initialized with `Atomic::new` and only
         // ever swapped with `Owned` values), and the pointee cannot be destroyed
-        // while `guard` is pinned (see `swap_state`).
+        // while `guard` is pinned (see `transition_state`).
         match unsafe { shared.deref() } {
             State::Closed(_) => true,
             State::HalfOpen(_, _) => true,
             old_state @ State::Open(until, fc) => {
-                if Instant::now() > *until {
+                if until.is_some_and(|until| Instant::now() > until) {
                     self.transition_state(guard, old_state, shared, || {
                         State::HalfOpen(RingBuffer::new(self.half_open_len), *fc)
                     });
@@ -107,15 +124,19 @@ impl Recloser {
         // so that the global epoch can keep advancing and garbage can be reclaimed.
         let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to deref a `Shared`"
+        )]
+        // SAFETY: `state` is never null (initialized with `Atomic::new` and only
         // ever swapped with `Owned` values), and the pointee cannot be destroyed
-        // while `guard` is pinned (see `swap_state`).
+        // while `guard` is pinned (see `transition_state`).
         match unsafe { shared.deref() } {
             old_state @ State::Closed(rb) => {
                 let failure_rate = rb.set_current(false);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
                     self.transition_state(guard, old_state, shared, || {
-                        State::Open(Instant::now() + self.open_wait, 1)
+                        State::Open(deadline_after(self.open_wait), 1)
                     });
                 }
             }
@@ -136,15 +157,19 @@ impl Recloser {
         // so that the global epoch can keep advancing and garbage can be reclaimed.
         let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to deref a `Shared`"
+        )]
+        // SAFETY: `state` is never null (initialized with `Atomic::new` and only
         // ever swapped with `Owned` values), and the pointee cannot be destroyed
-        // while `guard` is pinned (see `swap_state`).
+        // while `guard` is pinned (see `transition_state`).
         match unsafe { shared.deref() } {
             old_state @ State::Closed(rb) => {
                 let failure_rate = rb.set_current(true);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
                     self.transition_state(guard, old_state, shared, || {
-                        State::Open(Instant::now() + self.open_wait, 1)
+                        State::Open(deadline_after(self.open_wait), 1)
                     });
                 }
             }
@@ -152,13 +177,11 @@ impl Recloser {
                 let failure_rate = rb.set_current(true);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_half_open {
                     self.transition_state(guard, old_state, shared, || {
-                        let new_wait = match self.open_wait_strategy.as_ref() {
-                            None => Instant::now() + self.open_wait,
-                            Some(strategy) => {
-                                Instant::now() + strategy.next_wait(*fc, self.open_wait)
-                            }
+                        let wait = match self.open_wait_strategy.as_ref() {
+                            None => self.open_wait,
+                            Some(strategy) => strategy.next_wait(*fc, self.open_wait),
                         };
-                        State::Open(new_wait, fc + 1)
+                        State::Open(deadline_after(wait), fc.saturating_add(1))
                     });
                 }
             }
@@ -189,10 +212,16 @@ impl Recloser {
         );
 
         if swapped.is_ok() {
-            // Safety: `shared` has just been unlinked from `self.state` so no new
+            #[expect(
+                unsafe_code,
+                reason = "crossbeam-epoch requires unsafe to retire a pointer"
+            )]
+            // SAFETY: `shared` has just been unlinked from `self.state` so no new
             // reference to it can be obtained. Threads that already loaded it are
             // pinned, and the destruction is deferred until they all unpin.
-            unsafe { guard.defer_destroy(shared) };
+            unsafe {
+                guard.defer_destroy(shared);
+            }
 
             #[cfg(feature = "tracing")]
             self.emit_transition(_old_state.name(), new_state_name);
@@ -208,7 +237,12 @@ impl Recloser {
             .as_secs();
         let old_state_ts = self.state_started_ts.swap(swap_ts, Ordering::Relaxed);
         let name = self.name.as_deref();
-        emit_state_ended(name, old_state_name, swap_ts, swap_ts - old_state_ts);
+        emit_state_ended(
+            name,
+            old_state_name,
+            swap_ts,
+            swap_ts.saturating_sub(old_state_ts),
+        );
         emit_state_started(name, new_state_name, swap_ts);
     }
 }
@@ -257,12 +291,22 @@ fn emit_state_ended(name: Option<&str>, state: &'static str, ended_ts: u64, dura
 
 impl Drop for Recloser {
     fn drop(&mut self) {
-        // Safety: `&mut self` guarantees no other thread can access `state`,
-        // and `state` is never null.
-        unsafe {
-            let guard = epoch::unprotected();
-            drop(self.state.load(Ordering::Relaxed, guard).into_owned());
-        }
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to free the last state"
+        )]
+        // SAFETY: `&mut self` guarantees no other thread can access `state`.
+        let guard = unsafe { epoch::unprotected() };
+
+        let shared = self.state.load(Ordering::Relaxed, guard);
+
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to free the last state"
+        )]
+        // SAFETY: `state` is never null, and no other reference to it can exist
+        // since `&mut self` is held.
+        drop(unsafe { shared.into_owned() });
     }
 }
 
@@ -307,13 +351,31 @@ impl core::fmt::Debug for Recloser {
     }
 }
 
+/// Returns `Instant::now() + wait`, or `None` if that overflows [`Instant`].
+#[cfg(not(test))]
+fn deadline_after(wait: Duration) -> Option<Instant> {
+    Instant::now().checked_add(wait)
+}
+
+/// Test variant: `FakeClock` has no `checked_add`.
+#[cfg(test)]
+fn deadline_after(wait: Duration) -> Option<Instant> {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "test clock, small durations"
+    )]
+    Some(Instant::now() + wait)
+}
+
 /// The states a [`Recloser`] can be in.
 #[derive(Debug)]
 enum State {
     /// Allows calls until a failure_rate threshold is reached.
     Closed(RingBuffer),
-    /// Rejects all calls until the future [`Instant`] is reached. Carries the seed for flap count.
-    Open(Instant, u32),
+    /// Rejects all calls until the deadline is reached. The deadline is `None` when the
+    /// wait is too large to be represented as an [`Instant`] (e.g. `Duration::MAX`), in
+    /// which case the circuit stays open forever. Carries the seed for flap count.
+    Open(Option<Instant>, u32),
     /// Allows calls until the underlying [`RingBuffer`] is full,
     /// then calculates a failure_rate based on which the next transition will happen.
     /// Carries flap_count - number of times the circuit breaker transitioned between Open <-> HalfOpen
@@ -370,37 +432,53 @@ impl RecloserBuilder {
         self
     }
 
+    /// Sets the failure rate threshold, between `0.0` and `1.0`, for both the closed and
+    /// half-open states. See [`error_rate_closed`](Self::error_rate_closed) and
+    /// [`error_rate_half_open`](Self::error_rate_half_open). Defaults to `0.5`.
     pub fn error_rate(mut self, threshold: f32) -> Self {
         self.threshold_closed = threshold;
         self.threshold_half_open = threshold;
         self
     }
 
+    /// Sets the failure rate at or above which a closed circuit opens. Defaults to `0.5`.
     pub fn error_rate_closed(mut self, threshold: f32) -> Self {
         self.threshold_closed = threshold;
         self
     }
 
+    /// Sets the failure rate threshold of the half-open state: at or above it the circuit
+    /// opens again, at or below it the circuit closes. Defaults to `0.5`.
     pub fn error_rate_half_open(mut self, threshold: f32) -> Self {
         self.threshold_half_open = threshold;
         self
     }
 
+    /// Sets the number of calls recorded in the closed state before the failure rate is
+    /// evaluated. Must be greater than 0. Defaults to `100`.
     pub fn closed_len(mut self, closed_len: usize) -> Self {
         self.closed_len = closed_len;
         self
     }
 
+    /// Sets the number of calls recorded in the half-open state before the failure rate is
+    /// evaluated. Must be greater than 0. Defaults to `10`.
     pub fn half_open_len(mut self, half_open_len: usize) -> Self {
         self.half_open_len = half_open_len;
         self
     }
 
+    /// Sets how long the circuit stays open before going half-open. Defaults to 30 seconds.
     pub fn open_wait(mut self, open_wait: Duration) -> Self {
         self.open_wait = open_wait;
         self
     }
 
+    /// Sets a [`WaitStrategy`] computing how long the circuit stays open when it goes from
+    /// half-open back to open. Without one, [`open_wait`](Self::open_wait) is always used.
+    ///
+    /// The wait it returns is not bounded, so a growing strategy should cap it. See
+    /// [`WaitStrategy`] for an example.
     pub fn open_wait_strategy<F: WaitStrategy>(mut self, open_wait_strategy: F) -> Self {
         self.open_wait_strategy = Some(Box::new(open_wait_strategy));
         self
@@ -482,7 +560,37 @@ impl core::fmt::Debug for RecloserBuilder {
     }
 }
 
+/// Computes how long the circuit stays open when it goes from half-open back to open.
+/// The first opening, from closed, always waits [`RecloserBuilder::open_wait`].
+///
+/// Implemented for any `Fn(u32, Duration) -> Duration`.
+///
+/// The returned wait is not bounded: while it lasts, every call is rejected. A strategy
+/// that grows the wait (e.g. exponential backoff) should cap it, otherwise a flapping
+/// service can keep the circuit open for hours or years. A wait too large to be
+/// represented as an [`Instant`] (e.g. `Duration::MAX`) keeps the circuit open forever.
+///
+/// # Example
+///
+/// Exponential backoff, capped at 5 minutes:
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use recloser::Recloser;
+///
+/// let recloser = Recloser::custom()
+///     .open_wait(Duration::from_secs(1))
+///     .open_wait_strategy(|fail_count: u32, open_wait: Duration| {
+///         open_wait
+///             .saturating_mul(2u32.saturating_pow(fail_count))
+///             .min(Duration::from_secs(300))
+///     })
+///     .build();
+/// ```
 pub trait WaitStrategy: Send + Sync + 'static {
+    /// Returns the next open wait, given `fail_count`, the number of times the circuit
+    /// has opened since it was last closed, and the configured `open_wait`.
     fn next_wait(&self, fail_count: u32, open_wait: Duration) -> Duration;
 }
 
@@ -508,6 +616,18 @@ mod tests {
 
     fn sleep(time: u64) {
         FakeClock::advance_time(time);
+    }
+
+    fn state<'g>(recl: &Recloser, guard: &'g Guard) -> &'g State {
+        let shared = recl.state.load(Relaxed, guard);
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe to deref a `Shared`"
+        )]
+        // SAFETY: `state` is never null, and the pointee lives as long as `guard` is pinned.
+        unsafe {
+            shared.deref()
+        }
     }
 
     #[test]
@@ -577,10 +697,7 @@ mod tests {
                 recl.call(|| Err::<(), ()>(())),
                 Err(Error::Inner(()))
             ));
-            assert!(matches!(
-                unsafe { recl.state.load(Relaxed, guard).deref() },
-                State::Closed(_)
-            ));
+            assert!(matches!(state(recl, guard), State::Closed(_)));
         }
 
         // Transition to State::Open(1) on next call
@@ -588,10 +705,7 @@ mod tests {
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::Open(_, 1)
-        ));
+        assert!(matches!(state(recl, guard), State::Open(_, 1)));
         assert!(matches!(
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Rejected)
@@ -600,30 +714,21 @@ mod tests {
         // Transition to State::HalfOpen(1) on first call after 1 sec (open_wait duration)
         sleep(1500);
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::HalfOpen(_, 1)
-        ));
+        assert!(matches!(state(recl, guard), State::HalfOpen(_, 1)));
 
         // Fill the State::HaflOpen ring buffer
         assert!(matches!(
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::HalfOpen(_, 1)
-        ));
+        assert!(matches!(state(recl, guard), State::HalfOpen(_, 1)));
 
         // Transition to state State::Open(2) when failure rate above threshold
         assert!(matches!(
             recl.call(|| Err::<(), ()>(())),
             Err(Error::Inner(()))
         ));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::Open(_, 2)
-        ));
+        assert!(matches!(state(recl, guard), State::Open(_, 2)));
 
         assert!(matches!(
             recl.call(|| Err::<(), ()>(())),
@@ -633,20 +738,14 @@ mod tests {
         // Transition to State::HalfOpen(2) on first call after 1 sec (open_wait duration)
         sleep(1500);
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::HalfOpen(_, 2)
-        ));
+        assert!(matches!(state(recl, guard), State::HalfOpen(_, 2)));
 
         // Fill the State::HaflOpen ring buffer
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
 
         // Transition to State::Closed when failure rate below threshold
         assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
-        assert!(matches!(
-            unsafe { recl.state.load(Relaxed, guard).deref() },
-            State::Closed(_)
-        ));
+        assert!(matches!(state(recl, guard), State::Closed(_)));
     }
 
     #[test]
@@ -740,7 +839,7 @@ mod tests {
         let strategy = |fc, wait: Duration| {
             // simple exponential backoff
             let base: u64 = 2;
-            let wait_ms: u64 = wait.as_millis() as u64;
+            let wait_ms = u64::try_from(wait.as_millis()).unwrap();
             let next_wait_ms = base.pow(fc) * wait_ms;
 
             Duration::from_millis(next_wait_ms).min(Duration::from_secs(5))

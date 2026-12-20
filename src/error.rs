@@ -10,6 +10,7 @@ pub enum Error<E> {
 
 /// A trait used to determine whether an `E` should be considered as a failure.
 pub trait ErrorPredicate<E> {
+    /// Returns `true` if `err` should be recorded as a failure.
     fn is_err(&self, err: &E) -> bool;
 }
 
