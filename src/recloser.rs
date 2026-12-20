@@ -58,53 +58,42 @@ impl Recloser {
         P: ErrorPredicate<E>,
         F: FnOnce() -> Result<T, E>,
     {
-        let guard = &epoch::pin();
-
-        if !self.call_permitted(guard) {
+        if !self.call_permitted() {
             return Err(Error::Rejected);
         }
 
         match f() {
             Ok(ok) => {
-                self.on_success(guard);
+                self.on_success();
                 Ok(ok)
             }
             Err(err) => {
                 if predicate.is_err(&err) {
-                    self.on_error(guard);
+                    self.on_error();
                 } else {
-                    self.on_success(guard);
+                    self.on_success();
                 }
                 Err(Error::Inner(err))
             }
         }
     }
 
-    pub(crate) fn call_permitted(&self, guard: &Guard) -> bool {
+    pub(crate) fn call_permitted(&self) -> bool {
+        // Pin only for the duration of the state access, never across user code,
+        // so that the global epoch can keep advancing and garbage can be reclaimed.
+        let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: safe because `Shared::null()` is never used.
+        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        // ever swapped with `Owned` values), and the pointee cannot be destroyed
+        // while `guard` is pinned (see `swap_state`).
         match unsafe { shared.deref() } {
             State::Closed(_) => true,
             State::HalfOpen(_, _) => true,
-            _old_state @ State::Open(until, fc) => {
+            old_state @ State::Open(until, fc) => {
                 if Instant::now() > *until {
-                    let new_state = State::HalfOpen(RingBuffer::new(self.half_open_len), *fc);
-                    #[cfg(feature = "tracing")]
-                    let new_state_name = new_state.name();
-
-                    let _swapped = self.state.compare_exchange(
-                        shared,
-                        Owned::new(new_state),
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                        guard,
-                    );
-
-                    #[cfg(feature = "tracing")]
-                    if _swapped.is_ok() {
-                        self.emit_transition(_old_state.name(), new_state_name);
-                    }
-
+                    self.transition_state(guard, old_state, shared, || {
+                        State::HalfOpen(RingBuffer::new(self.half_open_len), *fc)
+                    });
                     true
                 } else {
                     false
@@ -113,22 +102,27 @@ impl Recloser {
         }
     }
 
-    pub(crate) fn on_success(&self, guard: &Guard) {
+    pub(crate) fn on_success(&self) {
+        // Pin only for the duration of the state access, never across user code,
+        // so that the global epoch can keep advancing and garbage can be reclaimed.
+        let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: safe because `Shared::null()` is never used.
+        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        // ever swapped with `Owned` values), and the pointee cannot be destroyed
+        // while `guard` is pinned (see `swap_state`).
         match unsafe { shared.deref() } {
-            _old_state @ State::Closed(rb) => {
+            old_state @ State::Closed(rb) => {
                 let failure_rate = rb.set_current(false);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
-                    self.transition_state(guard, _old_state, shared, || {
+                    self.transition_state(guard, old_state, shared, || {
                         State::Open(Instant::now() + self.open_wait, 1)
                     });
                 }
             }
-            _old_state @ State::HalfOpen(rb, _) => {
+            old_state @ State::HalfOpen(rb, _) => {
                 let failure_rate = rb.set_current(false);
                 if failure_rate > -1.0 && failure_rate <= self.threshold_half_open {
-                    self.transition_state(guard, _old_state, shared, || {
+                    self.transition_state(guard, old_state, shared, || {
                         State::Closed(RingBuffer::new(self.closed_len))
                     });
                 }
@@ -137,22 +131,27 @@ impl Recloser {
         };
     }
 
-    pub(crate) fn on_error(&self, guard: &Guard) {
+    pub(crate) fn on_error(&self) {
+        // Pin only for the duration of the state access, never across user code,
+        // so that the global epoch can keep advancing and garbage can be reclaimed.
+        let guard = &epoch::pin();
         let shared = self.state.load(Ordering::Acquire, guard);
-        // Safety: safe because `Shared::null()` is never used.
+        // Safety: `state` is never null (initialized with `Atomic::new` and only
+        // ever swapped with `Owned` values), and the pointee cannot be destroyed
+        // while `guard` is pinned (see `swap_state`).
         match unsafe { shared.deref() } {
-            _old_state @ State::Closed(rb) => {
+            old_state @ State::Closed(rb) => {
                 let failure_rate = rb.set_current(true);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
-                    self.transition_state(guard, _old_state, shared, || {
+                    self.transition_state(guard, old_state, shared, || {
                         State::Open(Instant::now() + self.open_wait, 1)
                     });
                 }
             }
-            _old_state @ State::HalfOpen(rb, fc) => {
+            old_state @ State::HalfOpen(rb, fc) => {
                 let failure_rate = rb.set_current(true);
                 if failure_rate > -1.0 && failure_rate >= self.threshold_half_open {
-                    self.transition_state(guard, _old_state, shared, || {
+                    self.transition_state(guard, old_state, shared, || {
                         let new_wait = match self.open_wait_strategy.as_ref() {
                             None => Instant::now() + self.open_wait,
                             Some(strategy) => {
@@ -181,7 +180,7 @@ impl Recloser {
         #[cfg(feature = "tracing")]
         let new_state_name = new_state.name();
 
-        let _swapped = self.state.compare_exchange(
+        let swapped = self.state.compare_exchange(
             shared,
             Owned::new(new_state),
             Ordering::Release,
@@ -189,8 +188,13 @@ impl Recloser {
             guard,
         );
 
-        #[cfg(feature = "tracing")]
-        if _swapped.is_ok() {
+        if swapped.is_ok() {
+            // Safety: `shared` has just been unlinked from `self.state` so no new
+            // reference to it can be obtained. Threads that already loaded it are
+            // pinned, and the destruction is deferred until they all unpin.
+            unsafe { guard.defer_destroy(shared) };
+
+            #[cfg(feature = "tracing")]
             self.emit_transition(_old_state.name(), new_state_name);
         }
     }
@@ -248,6 +252,17 @@ fn emit_state_ended(name: Option<&str>, state: &'static str, ended_ts: u64, dura
             ended_ts,
             duration_sec
         ),
+    }
+}
+
+impl Drop for Recloser {
+    fn drop(&mut self) {
+        // Safety: `&mut self` guarantees no other thread can access `state`,
+        // and `state` is never null.
+        unsafe {
+            let guard = epoch::unprotected();
+            drop(self.state.load(Ordering::Relaxed, guard).into_owned());
+        }
     }
 }
 
@@ -391,7 +406,18 @@ impl RecloserBuilder {
         self
     }
 
+    /// Builds the [`Recloser`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `closed_len` or `half_open_len` is `0`.
     pub fn build(self) -> Recloser {
+        assert!(self.closed_len > 0, "closed_len must be greater than 0");
+        assert!(
+            self.half_open_len > 0,
+            "half_open_len must be greater than 0"
+        );
+
         let state = State::Closed(RingBuffer::new(self.closed_len));
 
         #[cfg(feature = "tracing")]
@@ -487,30 +513,28 @@ mod tests {
     #[test]
     fn multi_errors() {
         let recl = Recloser::custom().closed_len(1).build();
-        let guard = &epoch::pin();
 
         let f = || Err::<(), ()>(());
         assert!(matches!(recl.call(f), Err(Error::Inner(()))));
-        assert!(recl.call_permitted(guard));
+        assert!(recl.call_permitted());
 
         let f = || Err::<(), usize>(12);
         assert!(matches!(recl.call(f), Err(Error::Inner(12))));
-        assert!(!recl.call_permitted(guard));
+        assert!(!recl.call_permitted());
     }
 
     #[test]
     fn error_predicate() {
         let recl = Recloser::custom().closed_len(1).build();
-        let guard = &epoch::pin();
 
         let f = || Err::<(), ()>(());
         let p = |_: &()| false;
 
         assert!(matches!(recl.call_with(p, f), Err(Error::Inner(()))));
-        assert!(recl.call_permitted(guard));
+        assert!(recl.call_permitted());
 
         assert!(matches!(recl.call_with(p, f), Err(Error::Inner(()))));
-        assert!(recl.call_permitted(guard));
+        assert!(recl.call_permitted());
     }
 
     #[test]
