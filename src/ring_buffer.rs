@@ -7,7 +7,7 @@ use std::sync::atomic::{
 /// A `true` value in the ring represents a call that failed.
 /// Therefore the failure rate is the ratio: card/len.
 #[derive(Debug)]
-pub struct RingBuffer {
+pub(crate) struct RingBuffer {
     spin_lock: AtomicBool,
     len: usize,
     card: AtomicUsize,
@@ -17,7 +17,7 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
-    pub fn new(len: usize) -> Self {
+    pub(crate) fn new(len: usize) -> Self {
         let mut buf = Vec::with_capacity(len);
 
         for _ in 0..len {
@@ -34,38 +34,53 @@ impl RingBuffer {
         }
     }
 
-    pub fn set_current(&self, val_new: bool) -> f32 {
+    /// Records a call result (`true` for a failure) and returns the failure rate, or `-1.0`
+    /// while the ring is not full yet.
+    pub(crate) fn set_current(&self, val_new: bool) -> f32 {
         while self.spin_lock.swap(true, Acquire) {
             std::hint::spin_loop();
         }
 
-        let i = self.index.load(Relaxed);
-        let j = if i == self.len - 1 { 0 } else { i + 1 };
+        // Nothing in `record` can panic, so the lock is always released.
+        let rate = self.record(val_new).unwrap_or(-1.0);
 
-        let val_old = self.ring[i].load(Relaxed);
+        self.spin_lock.store(false, Release);
+        rate
+    }
+
+    /// Must be called with `spin_lock` held. Only returns `None` if the invariants
+    /// (`index < len`, `card <= len`) are broken, in which case nothing is written.
+    fn record(&self, val_new: bool) -> Option<f32> {
+        let i = self.index.load(Relaxed);
+        let slot = self.ring.get(i)?;
+        let j = i.checked_add(1)?;
+        let j = if j == self.len { 0 } else { j };
+
+        let val_old = slot.load(Relaxed);
 
         let card_old = self.card.load(Relaxed);
-        let card_new = card_old - to_int(val_old) + to_int(val_new);
+        let card_new = card_old
+            .checked_sub(usize::from(val_old))?
+            .checked_add(usize::from(val_new))?;
 
         let rate = if self.filling.load(Relaxed) == self.len {
-            card_new as f32 / self.len as f32
+            #[expect(
+                clippy::as_conversions,
+                reason = "no lossless usize to f32 conversion, precision loss is fine for a ratio"
+            )]
+            let rate = card_new as f32 / self.len as f32;
+            rate
         } else {
             self.filling.fetch_add(1, Relaxed);
             -1.0
         };
 
-        self.ring[i].store(val_new, Relaxed);
+        slot.store(val_new, Relaxed);
         self.index.store(j, Relaxed);
         self.card.store(card_new, Relaxed);
 
-        self.spin_lock.store(false, Release);
-        rate
+        Some(rate)
     }
-}
-
-#[inline(always)]
-fn to_int(b: bool) -> usize {
-    if b { 1 } else { 0 }
 }
 
 #[cfg(test)]
@@ -105,7 +120,7 @@ mod tests {
 
         assert_eq!(
             rb.card.load(Relaxed),
-            rb.ring.iter().map(|b| to_int(b.load(Relaxed))).sum()
+            rb.ring.iter().map(|b| usize::from(b.load(Relaxed))).sum()
         );
         assert_eq!(
             (num_threads * loop_len * 3) % rb_len,

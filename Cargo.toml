@@ -2,10 +2,14 @@
 name = "recloser"
 version = "1.5.0"
 edition = "2024"
+rust-version = "1.87"
 description = "A concurrent circuit breaker implemented with ring buffers"
 readme = "README.md"
 repository = "https://github.com/lerouxrgd/recloser"
 license = "MIT"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
@@ -31,3 +35,37 @@ rand = "0.10"
 rayon = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.clippy]
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+# Nothing is printed, a library must not write to stdout/stderr
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+missing_errors_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+string_slice = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+# Errors are returned, never panicked
+unwrap_used = "deny"
+
+[lints.rust]
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+# `pub` only for actual public API, `pub(crate)` otherwise
+unreachable_pub = "deny"
+# Not `forbid`: crossbeam-epoch requires `unsafe`, each use is allowed locally with `#[expect]`
+unsafe_code = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
