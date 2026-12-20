@@ -4,7 +4,6 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use fake_clock::FakeClock;
 use rayon::prelude::*;
 
 use failsafe::{CircuitBreaker, Config, backoff, failure_policy};
@@ -12,13 +11,13 @@ use recloser::Recloser;
 
 const ITER_C: u64 = 10_000;
 
+/// Zero so that an open circuit goes half-open on the next call. With a real wait, the
+/// circuit trips within a few calls and the rest of the run only measures rejections.
+const OPEN_WAIT: Duration = Duration::ZERO;
+
 fn concurrent_iters() -> u64 {
     let cpus = u64::try_from(num_cpus::get()).unwrap_or(1);
     ITER_C.saturating_mul(cpus)
-}
-
-fn sleep(time: u64) {
-    FakeClock::advance_time(time);
 }
 
 fn dangerous_call(n: u64) -> Result<u64, u64> {
@@ -34,7 +33,7 @@ fn make_recloser() -> Recloser {
         .error_rate(0.01)
         .closed_len(10)
         .half_open_len(5)
-        .open_wait(Duration::from_secs(1))
+        .open_wait(OPEN_WAIT)
         .build()
 }
 
@@ -43,13 +42,13 @@ fn make_recloser_with_strategy() -> Recloser {
         .error_rate(0.01)
         .closed_len(10)
         .half_open_len(5)
-        .open_wait(Duration::from_secs(1))
+        .open_wait(OPEN_WAIT)
         .open_wait_strategy(|_, open_wait| open_wait)
         .build()
 }
 
 fn make_failsafe() -> impl CircuitBreaker {
-    let backoff = backoff::constant(Duration::from_secs(1));
+    let backoff = backoff::constant(OPEN_WAIT);
     let policy = failure_policy::consecutive_failures(1, backoff);
     Config::new().failure_policy(policy).build()
 }
@@ -57,39 +56,36 @@ fn make_failsafe() -> impl CircuitBreaker {
 fn recloser_simple() {
     let recloser = make_recloser();
 
-    (0..ITER_C).into_iter().for_each(|i| {
+    (0..ITER_C).for_each(|i| {
         match recloser.call(|| dangerous_call(i)) {
             Ok(_) => {}
             Err(recloser::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 
 fn recloser_simple_with_strategy() {
     let recloser = make_recloser_with_strategy();
 
-    (0..ITER_C).into_iter().for_each(|i| {
+    (0..ITER_C).for_each(|i| {
         match recloser.call(|| dangerous_call(i)) {
             Ok(_) => {}
             Err(recloser::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 
 fn failsafe_simple() {
     let circuit_breaker = make_failsafe();
 
-    (0..ITER_C).into_iter().for_each(|i| {
+    (0..ITER_C).for_each(|i| {
         match circuit_breaker.call(|| dangerous_call(i)) {
             Ok(_) => {}
             Err(failsafe::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 
@@ -102,7 +98,6 @@ fn recloser_concurrent() {
             Err(recloser::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 
@@ -115,7 +110,6 @@ fn recloser_concurrent_with_strategy() {
             Err(recloser::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 
@@ -128,7 +122,6 @@ fn failsafe_concurrent() {
             Err(failsafe::Error::Inner(_)) => {}
             Err(_) => {}
         };
-        sleep(1500);
     });
 }
 

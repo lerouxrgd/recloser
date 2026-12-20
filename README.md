@@ -138,15 +138,17 @@ tracing::event!(
 
 ## Performances
 
-Benchmarks for `Recloser` and `failsafe::CircuitBreaker`
-- Single threaded workload: same performances
-- Multi threaded workload: `Recloser` has **10x** better performances
+Benchmarks for `Recloser` and `failsafe::CircuitBreaker`, with a workload where every call
+is performed and recorded: 1 call in 5 fails, and an open circuit goes half-open on the
+next call, so both circuit breakers keep cycling through their states.
+- Single threaded workload: `Recloser` is about 1.6x slower (~84 ns per call)
+- Multi threaded workload: `Recloser` is about 1.2x slower
 
 ```sh
-recloser_simple         time:   [355.17 us 358.67 us 362.52 us]
-failsafe_simple         time:   [403.47 us 406.90 us 410.29 us]
-recloser_concurrent     time:   [668.44 us 674.26 us 680.48 us]
-failsafe_concurrent     time:   [11.523 ms 11.613 ms 11.694 ms]
+recloser_simple         time:   [835.75 µs 838.97 µs 842.77 µs]
+failsafe_simple         time:   [533.65 µs 535.64 µs 537.78 µs]
+recloser_concurrent     time:   [19.574 ms 19.848 ms 20.137 ms]
+failsafe_concurrent     time:   [16.715 ms 16.818 ms 16.921 ms]
 ```
 
-These benchmarks were run on a `Intel Core i7-6700HQ @ 8x 3.5GHz` CPU.
+These benchmarks were run on a `Intel Core i5-8365U @ 8x 1.6GHz` CPU.

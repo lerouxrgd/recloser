@@ -1,5 +1,5 @@
 #[cfg(test)]
-use fake_clock::FakeClock as Instant;
+use mock_instant::thread_local::Instant;
 #[cfg(feature = "tracing")]
 use std::borrow::Cow;
 #[cfg(feature = "tracing")]
@@ -352,19 +352,8 @@ impl core::fmt::Debug for Recloser {
 }
 
 /// Returns `Instant::now() + wait`, or `None` if that overflows [`Instant`].
-#[cfg(not(test))]
 fn deadline_after(wait: Duration) -> Option<Instant> {
     Instant::now().checked_add(wait)
-}
-
-/// Test variant: `FakeClock` has no `checked_add`.
-#[cfg(test)]
-fn deadline_after(wait: Duration) -> Option<Instant> {
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "test clock, small durations"
-    )]
-    Some(Instant::now() + wait)
 }
 
 /// The states a [`Recloser`] can be in.
@@ -609,13 +598,13 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use fake_clock::FakeClock;
+    use mock_instant::thread_local::MockClock;
     use rand::prelude::*;
 
     use super::*;
 
-    fn sleep(time: u64) {
-        FakeClock::advance_time(time);
+    fn sleep(millis: u64) {
+        MockClock::advance(Duration::from_millis(millis));
     }
 
     fn state<'g>(recl: &Recloser, guard: &'g Guard) -> &'g State {
