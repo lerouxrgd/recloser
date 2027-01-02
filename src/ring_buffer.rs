@@ -36,16 +36,13 @@ impl RingBuffer {
         }
     }
 
-    /// Records a call result (`true` for a failure) and returns the failure rate, or `-1.0`
-    /// for the first `len` calls, while the ring is filling.
-    pub(crate) fn set_current(&self, val_new: bool) -> f32 {
+    /// Records a call result (`true` for a failure) and returns the failure count clamped to
+    /// `0..=len`, or `None` for the first `len` calls, while the ring is filling.
+    pub(crate) fn record(&self, val_new: bool) -> Option<usize> {
         // Wraps around at `usize::MAX` (never reached on 64-bit targets). Then, for one lap,
         // the slot order jumps and the first `len` calls report filling again, both harmless.
         let i = self.index.fetch_add(1, Relaxed);
-        let Some(slot) = i.checked_rem(self.len).and_then(|i| self.ring.get(i)) else {
-            // Unreachable: `len > 0` is checked by `RecloserBuilder::build`.
-            return -1.0;
-        };
+        let slot = i.checked_rem(self.len).and_then(|i| self.ring.get(i))?;
 
         // Most calls write the value already in the slot, skip the write then. If another
         // call changes the slot meanwhile, its result takes the place of this one, and `card`
@@ -58,28 +55,39 @@ impl RingBuffer {
         let card = match (val_old, val_new) {
             (false, true) => self.card.fetch_add(1, Relaxed).wrapping_add(1),
             (true, false) => self.card.fetch_sub(1, Relaxed).wrapping_sub(1),
-            _ => self.card.load(Relaxed),
+            _ => {
+                if i < self.len {
+                    return None;
+                }
+                self.card.load(Relaxed)
+            }
         };
 
         // `fetch_add` hands out each index once, so exactly `len` calls fill the ring, even
         // when concurrent.
         if i < self.len {
-            return -1.0;
+            return None;
         }
 
-        self.rate(card)
+        // Clamped to `[0, len]` as concurrent calls can make `card` briefly go out of range.
+        Some(usize::try_from(card).unwrap_or(0).min(self.len))
     }
 
-    /// Failure rate for `card` failures, clamped to `[0, 1]` as concurrent calls can make
-    /// `card` briefly go out of `[0, len]`.
-    fn rate(&self, card: isize) -> f32 {
-        let card = usize::try_from(card).unwrap_or(0).min(self.len);
-        #[expect(
-            clippy::as_conversions,
-            reason = "no lossless usize to f32 conversion, precision loss is fine for a ratio"
-        )]
-        let rate = card as f32 / self.len as f32;
-        rate
+    /// Records a call result (`true` for a failure) and returns the failure rate, or `-1.0`
+    /// for the first `len` calls, while the ring is filling.
+    #[cfg(test)]
+    pub(crate) fn set_current(&self, val_new: bool) -> f32 {
+        match self.record(val_new) {
+            None => -1.0,
+            Some(card) => {
+                #[expect(
+                    clippy::as_conversions,
+                    reason = "no lossless usize to f32 conversion, precision loss is fine for a ratio"
+                )]
+                let rate = card as f32 / self.len as f32;
+                rate
+            }
+        }
     }
 }
 
@@ -168,5 +176,25 @@ mod tests {
         .sum();
 
         assert_eq!(filling_calls, rb_len);
+    }
+
+    #[test]
+    fn ring_buffer_record_filling_and_clamping() {
+        let rb = RingBuffer::new(3);
+
+        // Filling returns `None` for both unchanged (`false -> false`) and toggled slots.
+        assert_eq!(rb.record(false), None);
+        assert_eq!(rb.record(true), None);
+        assert_eq!(rb.record(false), None);
+
+        // Full ring returns exact failure count.
+        assert_eq!(rb.record(false), Some(1));
+        assert_eq!(rb.record(false), Some(0));
+
+        // Out-of-range transient `card` values under concurrency are clamped to `0..=len`.
+        rb.card.store(-2, Relaxed);
+        assert_eq!(rb.record(false), Some(0));
+        rb.card.store(5, Relaxed);
+        assert_eq!(rb.record(false), Some(3));
     }
 }

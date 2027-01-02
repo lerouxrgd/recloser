@@ -16,6 +16,12 @@ use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned, Shared};
 use crate::error::{AnyError, Error, ErrorPredicate};
 use crate::ring_buffer::RingBuffer;
 
+/// Pointer tags stored in the low alignment bits of `Recloser::state` so
+/// `call_permitted` can identify `Closed` and `HalfOpen` without pinning an epoch guard.
+const TAG_CLOSED: usize = 0;
+const TAG_HALF_OPEN: usize = 1;
+const TAG_OPEN: usize = 2;
+
 /// Target of the [`tracing`](https://docs.rs/tracing) events emitted on state transitions
 /// (requires the `tracing` feature).
 pub const RECLOSER_EVENT: &str = "recloser_event";
@@ -25,6 +31,12 @@ pub const RECLOSER_EVENT: &str = "recloser_event";
 pub struct Recloser {
     threshold_closed: f32,
     threshold_half_open: f32,
+    /// Smallest clamped failure count in `Closed` with `failure_rate(card, closed_len) >= threshold_closed`.
+    closed_open_min: usize,
+    /// Smallest clamped failure count in `HalfOpen` with `failure_rate(card, half_open_len) >= threshold_half_open`.
+    half_open_open_min: usize,
+    /// Exclusive upper bound in `HalfOpen`: `failure_rate(card, half_open_len) <= threshold_half_open` iff `card < half_open_close_limit`.
+    half_open_close_limit: usize,
     closed_len: usize,
     half_open_len: usize,
     open_wait: Duration,
@@ -91,7 +103,25 @@ impl Recloser {
         }
     }
 
+    #[inline]
     pub(crate) fn call_permitted(&self) -> bool {
+        // Closed and HalfOpen always permit calls; inspect the state pointer's tag bits
+        // without pinning an epoch guard or dereferencing the pointee.
+        #[expect(
+            unsafe_code,
+            reason = "crossbeam-epoch requires unsafe for unprotected load; the pointer is never dereferenced"
+        )]
+        // SAFETY: `unprotected()` is used solely to load the atomic pointer word and read
+        // its inline tag bits; the returned `Shared` is never dereferenced.
+        let unprotected = unsafe { epoch::unprotected() };
+        if self.state.load(Ordering::Acquire, unprotected).tag() != TAG_OPEN {
+            return true;
+        }
+        self.call_permitted_open()
+    }
+
+    #[cold]
+    fn call_permitted_open(&self) -> bool {
         // Pin only for the duration of the state access, never across user code,
         // so that the global epoch can keep advancing and garbage can be reclaimed.
         let guard = &epoch::pin();
@@ -133,16 +163,20 @@ impl Recloser {
         // while `guard` is pinned (see `transition_state`).
         match unsafe { shared.deref() } {
             old_state @ State::Closed(rb) => {
-                let failure_rate = rb.set_current(false);
-                if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
+                if rb
+                    .record(false)
+                    .is_some_and(|card| card >= self.closed_open_min)
+                {
                     self.transition_state(guard, old_state, shared, || {
                         State::Open(deadline_after(self.open_wait), 1)
                     });
                 }
             }
             old_state @ State::HalfOpen(rb, _) => {
-                let failure_rate = rb.set_current(false);
-                if failure_rate > -1.0 && failure_rate <= self.threshold_half_open {
+                if rb
+                    .record(false)
+                    .is_some_and(|card| card < self.half_open_close_limit)
+                {
                     self.transition_state(guard, old_state, shared, || {
                         State::Closed(RingBuffer::new(self.closed_len))
                     });
@@ -166,16 +200,20 @@ impl Recloser {
         // while `guard` is pinned (see `transition_state`).
         match unsafe { shared.deref() } {
             old_state @ State::Closed(rb) => {
-                let failure_rate = rb.set_current(true);
-                if failure_rate > -1.0 && failure_rate >= self.threshold_closed {
+                if rb
+                    .record(true)
+                    .is_some_and(|card| card >= self.closed_open_min)
+                {
                     self.transition_state(guard, old_state, shared, || {
                         State::Open(deadline_after(self.open_wait), 1)
                     });
                 }
             }
             old_state @ State::HalfOpen(rb, fc) => {
-                let failure_rate = rb.set_current(true);
-                if failure_rate > -1.0 && failure_rate >= self.threshold_half_open {
+                if rb
+                    .record(true)
+                    .is_some_and(|card| card >= self.half_open_open_min)
+                {
                     self.transition_state(guard, old_state, shared, || {
                         let wait = match self.open_wait_strategy.as_ref() {
                             None => self.open_wait,
@@ -189,6 +227,7 @@ impl Recloser {
         };
     }
 
+    #[cold]
     fn transition_state<F>(
         &self,
         guard: &Guard,
@@ -198,14 +237,20 @@ impl Recloser {
     ) where
         F: FnOnce() -> State,
     {
+        // Skip allocating the next state when another thread already swapped `state`.
+        if self.state.load(Ordering::Relaxed, guard) != shared {
+            return;
+        }
+
         let new_state = transition();
 
         #[cfg(feature = "tracing")]
         let new_state_name = new_state.name();
 
+        let new_tag = new_state.tag();
         let swapped = self.state.compare_exchange(
             shared,
-            Owned::new(new_state),
+            Owned::new(new_state).with_tag(new_tag),
             Ordering::Release,
             Ordering::Relaxed,
             guard,
@@ -315,6 +360,9 @@ impl core::fmt::Debug for Recloser {
         let Recloser {
             threshold_closed,
             threshold_half_open,
+            closed_open_min: _,
+            half_open_open_min: _,
+            half_open_close_limit: _,
             closed_len,
             half_open_len,
             open_wait,
@@ -351,6 +399,60 @@ impl core::fmt::Debug for Recloser {
     }
 }
 
+/// Failure rate `card as f32 / len as f32` for `card <= len`.
+fn failure_rate(card: usize, len: usize) -> f32 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "no lossless usize to f32 conversion, precision loss is fine for a ratio"
+    )]
+    let rate = card as f32 / len as f32;
+    rate
+}
+
+/// Smallest `card` in `0..=len` such that `failure_rate(card, len) >= threshold`,
+/// or `len.saturating_add(1)` if none exists (e.g. `threshold` is `NaN` or `> 1.0`).
+///
+/// Valid because `card -> (card as f32) / (len as f32)` is monotonically non-decreasing
+/// over `0..=len` under IEEE-754 round-to-nearest-even arithmetic.
+fn min_failures_ge(len: usize, threshold: f32) -> usize {
+    if threshold.is_nan() || failure_rate(len, len) < threshold {
+        return len.saturating_add(1);
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        if failure_rate(mid, len) >= threshold {
+            hi = mid;
+        } else {
+            lo = mid.saturating_add(1);
+        }
+    }
+    lo
+}
+
+/// Smallest `card` in `0..=len` such that `failure_rate(card, len) > threshold`,
+/// `0` if `threshold` is `NaN` or `< 0.0`, or `len.saturating_add(1)` if every
+/// `card <= len` satisfies `failure_rate(card, len) <= threshold`.
+///
+/// Thus `failure_rate(card, len) <= threshold` iff `card < max_failures_le_exclusive(len, threshold)`.
+fn max_failures_le_exclusive(len: usize, threshold: f32) -> usize {
+    if failure_rate(len, len) <= threshold {
+        return len.saturating_add(1);
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        if failure_rate(mid, len) <= threshold {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Returns `Instant::now() + wait`, or `None` if that overflows [`Instant`].
 fn deadline_after(wait: Duration) -> Option<Instant> {
     Instant::now().checked_add(wait)
@@ -372,6 +474,20 @@ enum State {
 }
 
 impl State {
+    fn tag(&self) -> usize {
+        const {
+            assert!(
+                align_of::<State>() >= 4,
+                "State alignment must provide at least 2 tag bits"
+            );
+        }
+        match self {
+            State::Closed(_) => TAG_CLOSED,
+            State::HalfOpen(_, _) => TAG_HALF_OPEN,
+            State::Open(_, _) => TAG_OPEN,
+        }
+    }
+
     #[cfg(feature = "tracing")]
     fn name(&self) -> &'static str {
         match self {
@@ -485,6 +601,11 @@ impl RecloserBuilder {
             "half_open_len must be greater than 0"
         );
 
+        let closed_open_min = min_failures_ge(self.closed_len, self.threshold_closed);
+        let half_open_open_min = min_failures_ge(self.half_open_len, self.threshold_half_open);
+        let half_open_close_limit =
+            max_failures_le_exclusive(self.half_open_len, self.threshold_half_open);
+
         let state = State::Closed(RingBuffer::new(self.closed_len));
 
         #[cfg(feature = "tracing")]
@@ -498,11 +619,14 @@ impl RecloserBuilder {
         Recloser {
             threshold_closed: self.threshold_closed,
             threshold_half_open: self.threshold_half_open,
+            closed_open_min,
+            half_open_open_min,
+            half_open_close_limit,
             closed_len: self.closed_len,
             half_open_len: self.half_open_len,
             open_wait: self.open_wait,
             open_wait_strategy: self.open_wait_strategy,
-            state: Atomic::new(state),
+            state: Atomic::from(Owned::new(state).with_tag(TAG_CLOSED)),
             #[cfg(feature = "tracing")]
             name: self.name,
             #[cfg(feature = "tracing")]
@@ -917,5 +1041,221 @@ mod tests {
                 .iter()
                 .all(|(name, _)| name.as_deref() == Some("inventory"))
         );
+    }
+
+    #[test]
+    fn integer_thresholds_match_float_rate() {
+        let thresholds = [
+            -1.0f32,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            0.001,
+            0.01,
+            0.1,
+            0.25,
+            1.0 / 3.0,
+            0.5,
+            2.0 / 3.0,
+            0.75,
+            0.99,
+            0.999_999_94,
+            1.0,
+            1.000_000_1,
+            2.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+
+        for len in [1usize, 2, 3, 4, 5, 7, 8, 10, 16, 31, 64, 100, 128, 257] {
+            for thr in thresholds {
+                let open_min = min_failures_ge(len, thr);
+                let close_limit = max_failures_le_exclusive(len, thr);
+                for card in 0..=len {
+                    let rate = failure_rate(card, len);
+                    assert_eq!(
+                        card >= open_min,
+                        rate >= thr,
+                        "ge mismatch: len={len}, thr={thr:?}, card={card}, open_min={open_min}"
+                    );
+                    assert_eq!(
+                        card < close_limit,
+                        rate <= thr,
+                        "le mismatch: len={len}, thr={thr:?}, card={card}, close_limit={close_limit}"
+                    );
+                }
+            }
+        }
+
+        // Large lengths past 2^24 where `usize as f32` rounds.
+        for len in [(1usize << 24) + 3, 1usize << 30] {
+            for thr in thresholds {
+                let open_min = min_failures_ge(len, thr);
+                let close_limit = max_failures_le_exclusive(len, thr);
+                let probes = [
+                    0,
+                    1,
+                    open_min.saturating_sub(1),
+                    open_min.min(len),
+                    open_min.saturating_add(1).min(len),
+                    close_limit.saturating_sub(1).min(len),
+                    close_limit.min(len),
+                    len.saturating_sub(1),
+                    len,
+                ];
+                for card in probes {
+                    let rate = failure_rate(card, len);
+                    assert_eq!(
+                        card >= open_min,
+                        rate >= thr,
+                        "large ge mismatch: len={len}, thr={thr:?}, card={card}"
+                    );
+                    assert_eq!(
+                        card < close_limit,
+                        rate <= thr,
+                        "large le mismatch: len={len}, thr={thr:?}, card={card}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_tag_tracks_state_and_drop() {
+        let recl = Recloser::custom()
+            .error_rate(0.5)
+            .closed_len(1)
+            .half_open_len(1)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        let guard = &epoch::pin();
+
+        // Starts Closed.
+        assert_eq!(recl.state.load(Relaxed, guard).tag(), TAG_CLOSED);
+
+        // Fill and trip to Open.
+        assert!(matches!(
+            recl.call(|| Err::<(), ()>(())),
+            Err(Error::Inner(()))
+        ));
+        assert_eq!(recl.state.load(Relaxed, guard).tag(), TAG_CLOSED);
+        assert!(matches!(
+            recl.call(|| Err::<(), ()>(())),
+            Err(Error::Inner(()))
+        ));
+        assert_eq!(recl.state.load(Relaxed, guard).tag(), TAG_OPEN);
+        assert!(!recl.call_permitted());
+
+        // Advance past open_wait -> HalfOpen.
+        sleep(1500);
+        assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert_eq!(recl.state.load(Relaxed, guard).tag(), TAG_HALF_OPEN);
+        assert!(recl.call_permitted());
+
+        // Succeed again -> back to Closed.
+        assert!(matches!(recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert_eq!(recl.state.load(Relaxed, guard).tag(), TAG_CLOSED);
+
+        // Drop separate instances in Open and HalfOpen states to exercise tagged Drop.
+        let open_recl = Recloser::custom()
+            .error_rate(0.5)
+            .closed_len(1)
+            .half_open_len(1)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        let _ = open_recl.call(|| Err::<(), ()>(()));
+        let _ = open_recl.call(|| Err::<(), ()>(()));
+        assert_eq!(open_recl.state.load(Relaxed, guard).tag(), TAG_OPEN);
+        drop(open_recl);
+
+        let half_open_recl = Recloser::custom()
+            .error_rate(0.5)
+            .closed_len(1)
+            .half_open_len(2)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        let _ = half_open_recl.call(|| Err::<(), ()>(()));
+        let _ = half_open_recl.call(|| Err::<(), ()>(()));
+        sleep(1500);
+        let _ = half_open_recl.call(|| Ok::<(), ()>(()));
+        assert_eq!(
+            half_open_recl.state.load(Relaxed, guard).tag(),
+            TAG_HALF_OPEN
+        );
+        drop(half_open_recl);
+    }
+
+    #[test]
+    fn edge_thresholds_nan_and_bounds() {
+        // NaN threshold: never trips from Closed.
+        let nan_recl = Recloser::custom()
+            .error_rate(f32::NAN)
+            .closed_len(2)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        for _ in 0..10 {
+            assert!(matches!(
+                nan_recl.call(|| Err::<(), ()>(())),
+                Err(Error::Inner(()))
+            ));
+        }
+
+        // Threshold > 1.0: never trips from Closed.
+        let high_recl = Recloser::custom()
+            .error_rate(1.1)
+            .closed_len(2)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        for _ in 0..10 {
+            assert!(matches!(
+                high_recl.call(|| Err::<(), ()>(())),
+                Err(Error::Inner(()))
+            ));
+        }
+
+        // Threshold == 0.0: trips on the first full-ring call even with zero errors.
+        let zero_recl = Recloser::custom()
+            .error_rate(0.0)
+            .closed_len(2)
+            .open_wait(Duration::from_secs(10))
+            .build();
+        assert!(matches!(zero_recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert!(matches!(zero_recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert!(matches!(zero_recl.call(|| Ok::<(), ()>(())), Ok(())));
+        assert!(matches!(
+            zero_recl.call(|| Ok::<(), ()>(())),
+            Err(Error::Rejected)
+        ));
+
+        // HalfOpen close boundary: with half_open_len=4 and error_rate_half_open=0.25,
+        // 2/4 (0.5) on success must stay HalfOpen while 1/4 (0.25) closes.
+        let half_recl = Recloser::custom()
+            .error_rate_closed(0.5)
+            .error_rate_half_open(0.25)
+            .closed_len(1)
+            .half_open_len(4)
+            .open_wait(Duration::from_secs(1))
+            .build();
+        let guard = &epoch::pin();
+        let _ = half_recl.call(|| Err::<(), ()>(()));
+        let _ = half_recl.call(|| Err::<(), ()>(()));
+        assert!(matches!(state(&half_recl, guard), State::Open(_, 1)));
+
+        sleep(1500);
+        // Enter HalfOpen and fill 4 slots: [Err, Err, Err, Ok] -> 3 failures.
+        let _ = half_recl.call(|| Err::<(), ()>(()));
+        let _ = half_recl.call(|| Err::<(), ()>(()));
+        let _ = half_recl.call(|| Err::<(), ()>(()));
+        let _ = half_recl.call(|| Ok::<(), ()>(()));
+        assert!(matches!(state(&half_recl, guard), State::HalfOpen(_, 1)));
+
+        // Next Ok overwrites slot 0 (Err -> Ok): 2 failures (0.5 > 0.25) -> stays HalfOpen.
+        let _ = half_recl.call(|| Ok::<(), ()>(()));
+        assert!(matches!(state(&half_recl, guard), State::HalfOpen(_, 1)));
+
+        // Next Ok overwrites slot 1 (Err -> Ok): 1 failure (0.25 <= 0.25) -> closes.
+        let _ = half_recl.call(|| Ok::<(), ()>(()));
+        assert!(matches!(state(&half_recl, guard), State::Closed(_)));
     }
 }
